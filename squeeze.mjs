@@ -3,25 +3,28 @@
 // For each screenshot it screens every pixel-exact way of writing the image that the contest's decoder
 // accepts, then keeps the smallest file:
 //   - colour forms: a palette (colour type 3, PLTE + a short tRNS) when the image holds at most 256
-//     colours, in three palette orders (by count, by luminance, by first occurrence); grey (0) or
+//     colours, in two palette orders (by count, by luminance); grey (0) or
 //     grey+alpha (4) when every pixel is grey; RGB (2) when opaque; a tRNS key colour instead of an
 //     alpha channel when exactly one fully transparent value appears and no opaque pixel uses it;
 //     RGBA (6) otherwise.
-//   - filterings of each form: every row one fixed filter (none, sub, up, paeth) or each row its own,
-//     chosen per row by the minimum-sum heuristic, by the fewest distinct neighbouring byte pairs, or
-//     by the row's byte entropy.
+//   - filterings of each form: every row one fixed filter (none or up), or each row its own, chosen
+//     per row by the fewest distinct neighbouring byte pairs.
 // The screen weighs each candidate by deflating it once at zlib level 6; the three lightest candidates
-// are then re-deflated at level 9 under several strategies and the smallest stream wins. Every choice
-// is a fixed function of the pixels — no clock, no randomness — so two runs write identical bytes.
+// are then re-deflated at level 9 under several strategies and the smallest stream wins. The lightest
+// candidate's data also goes through an optimal-parse deflater (optdeflate.mjs: hash-chain match
+// search, shortest-path parse under a frequency cost model, length-limited Huffman codes), with the
+// search depth tiered by the data size and a sampled probe gating the largest inputs; its stream is
+// verified by inflating it back before it may win. Every choice is a fixed function of the pixels —
+// no clock, no randomness — so two runs write identical bytes.
 
-import { constants, deflateSync } from 'node:zlib';
+import { constants, deflateSync, inflateSync } from 'node:zlib';
 import { filterRow, ihdrOf, pngOf, signedSum } from './png.mjs';
+import { optDeflate } from './optdeflate.mjs';
 
 const SCREEN_OPTS = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
 const FINAL_OPTS = Object.freeze([
   Object.freeze({ level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }),
   Object.freeze({ level: 9, memLevel: 8, strategy: constants.Z_FILTERED }),
-  Object.freeze({ level: 9, memLevel: 9, strategy: constants.Z_FILTERED }),
 ]);
 const RLE_OPTS = Object.freeze({ level: 9, memLevel: 8, strategy: constants.Z_RLE });
 
@@ -192,9 +195,9 @@ function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    for (const order of ['count', 'luminance', 'occurrence']) {
+    for (const order of ['count', 'luminance']) {
       const p = paletteForm(rgba, colours, order);
-      forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters: [0, 'minsum', 'pairs'] });
+      forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters: [0, 'pairs'] });
     }
     if (!grey) return forms;
   }
@@ -209,7 +212,7 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, (key >>> 16) & 0xff, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 4, 'minsum', 'pairs', 'entropy'] });
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 2, 'pairs'] });
   return forms;
 }
 
@@ -227,8 +230,43 @@ function pngOfForm(width, height, form, idat) {
 }
 
 /**
+ * The optimal-parse deflater's stream for a finalist's filtered data, or null when it should not
+ * be used: the search runs deepest on the smallest data; mid-size data is skipped (its gains per
+ * second were the worst of the set); the largest data is gated by a sampled probe — a slice from
+ * the middle of the data (the first rows of a screenshot are often flat and say little about the
+ * rest) must compress clearly better than zlib before the full run is earned. The stream is only
+ * returned once inflating it reproduces the data byte for byte; any failure falls back to zlib.
+ */
+function optStream(data) {
+  let stream = null;
+  try {
+    if (data.length <= 1100000) {
+      stream = optDeflate(data, 3, 1024, 258);
+    } else if (data.length > 3000000) {
+      const mid = data.length >> 1;
+      const sample = data.subarray(mid, mid + 393216);
+      const probe = optDeflate(sample, 2, 512, 48);
+      const probeZlib = deflateSync(sample, FINAL_OPTS[0]);
+      if (probe.length < probeZlib.length * 0.99) stream = optDeflate(data, 2, 512, 48);
+    }
+  } catch {
+    stream = null;
+  }
+  if (stream === null) return null;
+  try {
+    const back = inflateSync(stream);
+    if (back.length !== data.length) return null;
+    for (let i = 0; i < data.length; i++) if (back[i] !== data[i]) return null;
+  } catch {
+    return null;
+  }
+  return stream;
+}
+
+/**
  * The smallest lossless PNG of the image this entry can write: screen every form and filtering at
- * level 6, re-deflate the three lightest at level 9 under several strategies, keep the smallest file.
+ * level 6, re-deflate the three lightest at level 9 under several strategies, and also try the
+ * optimal-parse deflater on the lightest candidate; keep the smallest file.
  */
 export function squeezePng(rgba, width, height) {
   const finalists = [];
@@ -245,14 +283,30 @@ export function squeezePng(rgba, width, height) {
   }
   let best = null;
   for (const cand of finalists) {
-    const overhead = chunkBytes(cand.form);
-    const tries = cand.form.colourType === 3 ? [...FINAL_OPTS, RLE_OPTS] : FINAL_OPTS;
-    for (const opts of tries) {
-      const stream = deflateSync(cand.data, opts);
-      const weight = stream.length + overhead;
-      if (best === null || weight < best.weight) best = { form: cand.form, stream: new Uint8Array(stream), weight };
-    }
     if (best === null || cand.weight < best.weight) best = { form: cand.form, stream: cand.stream, weight: cand.weight };
+  }
+  const top = finalists[0];
+  const opt = optStream(top.data);
+  let optWon = false;
+  if (opt !== null) {
+    const weight = opt.length + chunkBytes(top.form);
+    if (weight < best.weight) {
+      best = { form: top.form, stream: opt, weight };
+      optWon = weight < top.weight * 0.995;
+    }
+  }
+  // The level-9 passes only run when the optimal-parse stream did not win decisively: they have
+  // never beaten it by then, and skipping them keeps the whole set well inside the time wall.
+  if (!optWon) {
+    for (const cand of finalists) {
+      const overhead = chunkBytes(cand.form);
+      const tries = cand.form.colourType === 3 ? [...FINAL_OPTS, RLE_OPTS] : FINAL_OPTS;
+      for (const opts of tries) {
+        const stream = deflateSync(cand.data, opts);
+        const weight = stream.length + overhead;
+        if (weight < best.weight) best = { form: cand.form, stream: new Uint8Array(stream), weight };
+      }
+    }
   }
   return pngOfForm(width, height, best.form, best.stream);
 }
